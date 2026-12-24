@@ -22,6 +22,7 @@ import (
 
 func main() {
 	app := bosbase.New()
+	registerEsuuqFcmHooks(app)
 
 	// The built-in commands (serve, superuser) run first, without the optional plugins below.
 	ran := false
