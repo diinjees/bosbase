@@ -64,7 +64,7 @@ After a domain change, update it at `/_/#/settings`.
 | `--domain` | required | Public domain of the site. |
 | `--email` | `admin@<domain>` | Address given to Let's Encrypt. |
 | `--admin-email` | `admin@<domain>` | E-mail of the first superuser. |
-| `--version` | `latest` | Image tag of [`bosbase/ebase`](https://hub.docker.com/r/bosbase/ebase/tags), eg. `0.0.8`. |
+| `--version` | `latest` | Image tag of [`03kaa3/ebase`](https://hub.docker.com/r/03kaa3/ebase/tags), eg. `0.0.8`. |
 | `--mail-hostname` | `mail.<domain>` | MX host name of the mail server. |
 | `--public-ip` | detected | Public IP, only shown in the DNS records of the mail setup. |
 | `--full` | off | Also run the Python functions service and the WASM plugins (they need about 1GB more memory). |

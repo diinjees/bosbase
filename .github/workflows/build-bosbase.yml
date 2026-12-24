@@ -66,5 +66,5 @@ jobs:
           file: docker/Dockerfile
           push: true
           tags: |
-            bosbase/ebase:latest
-            bosbase/ebase:sha-${{ github.sha }}
+            03kaa3/ebase:latest
+            03kaa3/ebase:sha-${{ github.sha }}
