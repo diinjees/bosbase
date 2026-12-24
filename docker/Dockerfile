@@ -65,12 +65,12 @@ COPY rueidis/go.mod rueidis/go.sum ./rueidis/
 
 # Optimize Go module downloads with multiple strategies:
 # 1. BuildKit cache mount - persists module cache between builds
-# 2. GOPROXY=direct - bypasses proxy for faster direct downloads (or use a proxy if you have one)
+# 2. Use the Go module proxy first, with direct downloads as a fallback for uncached modules
 # 3. GOSUMDB=sum.golang.org - uses checksum database (or 'off' if security allows)
 # 4. GOMODCACHE - explicit cache location
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    GOPROXY=direct \
+    GOPROXY=https://proxy.golang.org,direct \
     GOSUMDB=sum.golang.org \
     GOMODCACHE=/go/pkg/mod \
     go mod download
@@ -116,6 +116,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
             export CXX=g++ && \
             echo "Building with CGO and WasmEdge support"; \
         else \
+            export CGO_ENABLED=0 && \
             echo "Building without CGO or WasmEdge"; \
         fi && \
         go build -o /out/bosbase ./examples/base \
