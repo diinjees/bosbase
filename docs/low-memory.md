@@ -34,7 +34,7 @@ Existing deployments that use the Python functions or the WASM plugins must set
 ```yaml
 services:
   bosbase:
-    image: bosbase/bosbase:latest
+    image: bosbase/ebase:latest
     mem_limit: 512m
     environment:
       SASSPB_POSTGRES_URL: postgres://user:password@db-host:5432/bosbase?sslmode=disable

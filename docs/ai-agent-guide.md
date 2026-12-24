@@ -47,7 +47,7 @@ docker run -d --name bb-pg -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=pbosbase \
   -e PGDATA=/var/lib/postgresql/data -p 127.0.0.1:55432:5432 pgvector/pgvector:pg18
 docker run -d --name bb --network host \
   -e SASSPB_POSTGRES_URL='postgres://postgres:pw@127.0.0.1:55432/pbosbase?sslmode=disable' \
-  -e BS_ENCRYPTION_KEY="$(openssl rand -hex 16)" bosbase/bosbase:latest
+  -e BS_ENCRYPTION_KEY="$(openssl rand -hex 16)" bosbase/ebase:latest
 docker exec bb /pb/bosbase-lite superuser upsert admin@example.com 'Admin12345!'
 curl -fsS http://127.0.0.1:8090/api/health        # {"message":"API is healthy.","code":200,...}
 ```

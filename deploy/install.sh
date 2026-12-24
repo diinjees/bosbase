@@ -8,7 +8,7 @@
 #   --domain NAME        public domain of the site (required, its DNS record must point to this server)
 #   --email ADDRESS      e-mail given to Let's Encrypt (default: admin@<domain>)
 #   --dir PATH           install directory (default: /opt/bosbase)
-#   --version TAG        image tag of bosbase/bosbase (default: latest)
+#   --version TAG        image tag of bosbase/ebase (default: latest)
 #   --mail-hostname NAME MX host name of the mail server (default: mail.<domain>)
 #   --public-ip IP       public IP of the server, only shown in the DNS records (default: detected from the network interfaces)
 #   --admin-email ADDRESS  e-mail of the first superuser (default: admin@<domain>)

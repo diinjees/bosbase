@@ -21,7 +21,7 @@ services:
     networks: [bosbase-net]
 
   bosbase:
-    image: bosbase/bosbase:${BOSBASE_VERSION:-latest}
+    image: bosbase/ebase:${BOSBASE_VERSION:-latest}
     restart: unless-stopped
     mem_limit: ${BOSBASE_MEM_LIMIT:-900m}
     environment:

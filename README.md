@@ -1,7 +1,7 @@
 # BosBase
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Docker Image](https://img.shields.io/docker/pulls/bosbase/bosbase.svg)](https://hub.docker.com/r/bosbase/bosbase)
+[![Docker Image](https://img.shields.io/docker/pulls/bosbase/ebase.svg)](https://hub.docker.com/r/bosbase/ebase)
 
 **BosBase is your digital brain for the AI era. Built to be operated entirely by AI agents.**
 
@@ -35,7 +35,7 @@ Already have an account? [Try saving a private note](#let-an-ai-assistant-use-bo
 
 Use a Linux AMD64 server with root access and a domain pointing to it. Caddy needs ports 80 and 443. The default installation also binds port 25 for mail. If you already run a web or mail server, review the [deployment files](deploy/) before installing.
 
-Replace the example domain and addresses. The installer uses the [published Docker image](https://hub.docker.com/r/bosbase/bosbase/tags), sets up Docker if needed, starts BosBase, PostgreSQL and Caddy, and creates the first superuser. Use `--no-firewall` if you manage firewall rules yourself.
+Replace the example domain and addresses. The installer uses the [published Docker image](https://hub.docker.com/r/bosbase/ebase/tags), sets up Docker if needed, starts BosBase, PostgreSQL and Caddy, and creates the first superuser. Use `--no-firewall` if you manage firewall rules yourself.
 
 ```bash
 git clone https://github.com/bosbase/bosbase.git
@@ -81,7 +81,7 @@ services:
       timeout: 3s
       retries: 30
   bosbase:
-    image: bosbase/bosbase:0.0.15
+    image: bosbase/ebase:0.0.15
     depends_on:
       db:
         condition: service_healthy
