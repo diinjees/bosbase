@@ -79,6 +79,10 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # Note: ui/dist/ is excluded in .dockerignore, so our built dist won't be overwritten
 COPY . .
 
+# WasmEdge is optional; stage its files so the runtime COPY works when the directory is absent.
+RUN mkdir -p /out/wasmedge && \
+    if [ -d "wasmedge" ]; then cp -a wasmedge/. /out/wasmedge/; fi
+
 # Copy the built UI from ui-builder stage (overwrites any existing dist)
 COPY --from=ui-builder /ui/dist ./ui/dist
 
@@ -172,7 +176,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked
 
 
-COPY wasmedge /usr/local
+COPY --from=builder /out/wasmedge/ /usr/local/
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY docker/start-gunicorn.sh /pb/start-gunicorn.sh
 COPY docker/start-bosbase.sh /pb/start-bosbase.sh
