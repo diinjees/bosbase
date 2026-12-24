@@ -65,6 +65,4 @@ jobs:
           context: .
           file: docker/Dockerfile
           push: true
-          tags: |
-            03kaa3/ebase:latest
-            03kaa3/ebase:sha-${{ github.sha }}
+          tags: 03kaa3/ebase:latest
