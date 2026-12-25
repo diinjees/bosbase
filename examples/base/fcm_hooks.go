@@ -417,6 +417,47 @@ func esuuqLoadShiftStartedOnDate(app core.App, target time.Time) (map[string]boo
 	return started, nil
 }
 
+// Checks if staff has an open (started and not ended) shift_supports record on the given date.
+func esuuqHasActiveShiftOnDate(app core.App, staff *core.Record, target time.Time) (bool, error) {
+	dayPadded := target.Format("02")
+	dayPlain := strconv.Itoa(target.Day())
+	monthName := target.Format("January")
+	yearStr := target.Format("2006")
+
+	dayFilter := fmt.Sprintf("day='%s'", dayPadded)
+	if dayPlain != dayPadded {
+		dayFilter = fmt.Sprintf("(day='%s' || day='%s')", dayPadded, dayPlain)
+	}
+	filter := fmt.Sprintf("%s && monthly='%s' && year='%s'", dayFilter, monthName, yearStr)
+
+	records, err := app.FindRecordsByFilter("shift_supports", filter, "", 500, 0)
+	if err != nil {
+		return false, err
+	}
+
+	staffKey := strings.ToLower(strings.TrimSpace(staff.Id))
+	staffCode := strings.ToLower(strings.TrimSpace(staff.GetString("staff_id")))
+	fullName := strings.ToLower(strings.TrimSpace(staff.GetString("fullName")))
+
+	for _, rec := range records {
+		if strings.TrimSpace(rec.GetString("startshift")) == "" {
+			continue
+		}
+		if strings.TrimSpace(rec.GetString("endshift")) != "" {
+			continue
+		}
+		uid := strings.ToLower(strings.TrimSpace(rec.GetString("support_users")))
+		creator := strings.ToLower(strings.TrimSpace(rec.GetString("createdBy")))
+		matched := (staffKey != "" && (uid == staffKey || creator == staffKey)) ||
+			(staffCode != "" && (uid == staffCode || creator == staffCode)) ||
+			(fullName != "" && creator == fullName)
+		if matched {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func esuuqFindTicketRecord(app core.App, ticketID, ticketNumber string) *core.Record {
 	if id := strings.TrimSpace(ticketID); id != "" {
 		if rec, err := app.FindRecordById("support_tickets", id); err == nil && rec != nil {
@@ -577,6 +618,48 @@ func registerEsuuqFcmHooks(app core.App) {
 			}
 		}(token, n)
 	}
+
+	// Auto-restore injobStatus -> InJob inside the same DB write when a SUPPORT staff member
+	// reconnects ONLINE after a temporary disconnect while still having an un-ended shift.
+	app.OnRecordUpdate("staff_users").BindFunc(func(e *core.RecordEvent) error {
+		if e.Record == nil {
+			return e.Next()
+		}
+		if !strings.EqualFold(strings.TrimSpace(e.Record.GetString("role")), "SUPPORT") {
+			return e.Next()
+		}
+		if !strings.EqualFold(strings.TrimSpace(e.Record.GetString("status")), "ONLINE") {
+			return e.Next()
+		}
+		if strings.EqualFold(strings.TrimSpace(e.Record.GetString("injobStatus")), "InJob") {
+			return e.Next()
+		}
+
+		nowLocal := time.Now().UTC().In(shiftLoc)
+		hasActiveShift, err := esuuqHasActiveShiftOnDate(app, e.Record, nowLocal)
+		if err != nil {
+			log.Printf("[FCM] active shift check failed staff=%s: %v", e.Record.Id, err)
+			return e.Next()
+		}
+		if !hasActiveShift {
+			startMin, endMin, hasStart, hasEnd := esuuqParseStaffShiftWindowMinutes(e.Record)
+			nowMin := nowLocal.Hour()*60 + nowLocal.Minute()
+			if hasStart && hasEnd && endMin < startMin && nowMin < endMin {
+				hasYesterday, yErr := esuuqHasActiveShiftOnDate(app, e.Record, nowLocal.AddDate(0, 0, -1))
+				if yErr != nil {
+					log.Printf("[FCM] overnight active shift check failed staff=%s: %v", e.Record.Id, yErr)
+					return e.Next()
+				}
+				hasActiveShift = hasYesterday
+			}
+		}
+
+		if hasActiveShift {
+			e.Record.Set("injobStatus", "InJob")
+			log.Printf("[FCM] auto-restore InJob staff=%s (active shift found on reconnect)", e.Record.Id)
+		}
+		return e.Next()
+	})
 
 	// Notify assigned staff member on a new WAITING_AGENT ticket.
 	// If unassigned, broadcast ONLY to staff_users where role == SUPPORT, status == ONLINE, and injobStatus == InJob.
