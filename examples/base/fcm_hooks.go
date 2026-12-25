@@ -36,6 +36,7 @@ const (
 	esuuqTokenURL         = "https://oauth2.googleapis.com/token"
 	esuuqDefaultShiftTZ   = "Africa/Addis_Ababa"
 	esuuqShiftCronID      = "esuuq_shift_reminder"
+	esuuqOfflineTimeout   = 3 * time.Minute
 )
 
 var (
@@ -75,6 +76,13 @@ type esuuqShiftReminderCache struct {
 
 func newEsuuqShiftReminderCache() *esuuqShiftReminderCache {
 	return &esuuqShiftReminderCache{sent: make(map[string]string)}
+}
+
+func (c *esuuqShiftReminderCache) hasSent(key, today string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	day, exists := c.sent[key]
+	return exists && day == today
 }
 
 func (c *esuuqShiftReminderCache) shouldSend(key, today string) bool {
@@ -316,6 +324,98 @@ func esuuqLoadAllStaffTokens(app core.App) []string {
 	return tokens
 }
 
+// Loads tokens only for active on-duty support staff:
+// role == SUPPORT, status == ONLINE, injobStatus == InJob.
+func esuuqLoadEligibleSupportTokens(app core.App) []string {
+	records, err := app.FindAllRecords("staff_users")
+	if err != nil {
+		log.Printf("[FCM] failed to read staff_users: %v", err)
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(records))
+	tokens := make([]string, 0, len(records))
+	for _, r := range records {
+		if !strings.EqualFold(strings.TrimSpace(r.GetString("role")), "SUPPORT") {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(r.GetString("status")), "ONLINE") {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(r.GetString("injobStatus")), "InJob") {
+			continue
+		}
+		tok := esuuqFirstNonEmpty(r.GetString("fcmToken"), r.GetString("fcm_token"))
+		if tok == "" {
+			continue
+		}
+		if _, exists := seen[tok]; exists {
+			continue
+		}
+		seen[tok] = struct{}{}
+		tokens = append(tokens, tok)
+	}
+	return tokens
+}
+
+func esuuqParseLastSeenUTC(staff *core.Record) (time.Time, bool) {
+	if dt := staff.GetDateTime("lastSeenAt").Time(); !dt.IsZero() {
+		return dt.UTC(), true
+	}
+	raw := strings.TrimSpace(staff.GetString("lastSeenAt"))
+	if raw == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.000Z",
+		"2006-01-02 15:04:05.000Z07:00",
+		"2006-01-02 15:04:05Z",
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// Queries shift_supports strictly for today's date (day/monthly/year matching the app schema)
+// and returns a set of support_users IDs / createdBy staff codes that started a shift today.
+func esuuqLoadShiftStartedToday(app core.App, now time.Time) (map[string]bool, error) {
+	dayPadded := now.Format("02")
+	dayPlain := strconv.Itoa(now.Day())
+	monthName := now.Format("January")
+	yearStr := now.Format("2006")
+
+	dayFilter := fmt.Sprintf("day='%s'", dayPadded)
+	if dayPlain != dayPadded {
+		dayFilter = fmt.Sprintf("(day='%s' || day='%s')", dayPadded, dayPlain)
+	}
+	filter := fmt.Sprintf("%s && monthly='%s' && year='%s'", dayFilter, monthName, yearStr)
+
+	records, err := app.FindRecordsByFilter("shift_supports", filter, "", 500, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	started := make(map[string]bool, len(records)*2)
+	for _, rec := range records {
+		if strings.TrimSpace(rec.GetString("startshift")) == "" {
+			continue
+		}
+		if uid := strings.TrimSpace(rec.GetString("support_users")); uid != "" {
+			started[strings.ToLower(uid)] = true
+		}
+		if creator := strings.TrimSpace(rec.GetString("createdBy")); creator != "" {
+			started[strings.ToLower(creator)] = true
+		}
+	}
+	return started, nil
+}
+
 func esuuqFindTicketRecord(app core.App, ticketID, ticketNumber string) *core.Record {
 	if id := strings.TrimSpace(ticketID); id != "" {
 		if rec, err := app.FindRecordById("support_tickets", id); err == nil && rec != nil {
@@ -387,10 +487,10 @@ func esuuqParseTimeToMinutes(raw string) (int, bool) {
 	return hour*60 + minute, true
 }
 
-// Supports either fast numeric minutes fields (shiftStartMinutes / shiftStart, e.g. 480 = 08:00)
+// Supports numeric minutes fields (shiftStartMinutes/shiftStart, shiftEndMinutes/shiftEnd)
 // OR the existing text field shift (e.g. "08:00-16:00", "8:00 AM - 4:00 PM", "08:00 to 16:00").
-func esuuqParseStaffShiftStartMinutes(staff *core.Record) (int, bool) {
-	for _, field := range []string{"shiftStartMinutes", "shiftStart", "shift_start"} {
+func esuuqParseMinuteField(staff *core.Record, fields []string) (int, bool) {
+	for _, field := range fields {
 		raw := strings.TrimSpace(staff.GetString(field))
 		if raw == "" {
 			continue
@@ -402,16 +502,31 @@ func esuuqParseStaffShiftStartMinutes(staff *core.Record) (int, bool) {
 			return mins, true
 		}
 	}
+	return 0, false
+}
+
+func esuuqParseStaffShiftWindowMinutes(staff *core.Record) (startMin int, endMin int, hasStart bool, hasEnd bool) {
+	startMin, hasStart = esuuqParseMinuteField(staff, []string{"shiftStartMinutes", "shiftStart", "shift_start"})
+	endMin, hasEnd = esuuqParseMinuteField(staff, []string{"shiftEndMinutes", "shiftEnd", "shift_end"})
+	if hasStart && hasEnd {
+		return startMin, endMin, true, true
+	}
 
 	shiftText := strings.TrimSpace(staff.GetString("shift"))
 	if shiftText == "" {
-		return 0, false
+		return startMin, endMin, hasStart, hasEnd
 	}
 	parts := esuuqShiftSplitRe.Split(shiftText, -1)
 	if len(parts) != 2 {
-		return 0, false
+		return startMin, endMin, hasStart, hasEnd
 	}
-	return esuuqParseTimeToMinutes(parts[0])
+	if !hasStart {
+		startMin, hasStart = esuuqParseTimeToMinutes(parts[0])
+	}
+	if !hasEnd {
+		endMin, hasEnd = esuuqParseTimeToMinutes(parts[1])
+	}
+	return startMin, endMin, hasStart, hasEnd
 }
 
 func esuuqFirstNonEmpty(values ...string) string {
@@ -442,6 +557,7 @@ func registerEsuuqFcmHooks(app core.App) {
 	}
 
 	shiftCache := newEsuuqShiftReminderCache()
+	missedShiftCache := newEsuuqShiftReminderCache()
 	shiftLoc := esuuqLoadShiftLocation()
 
 	dispatchToToken := func(token string, n esuuqPushNotification, onDelivered func()) {
@@ -464,7 +580,7 @@ func registerEsuuqFcmHooks(app core.App) {
 	}
 
 	// Notify assigned staff member on a new WAITING_AGENT ticket.
-	// If unassigned, broadcast to all staff_users with an fcmToken.
+	// If unassigned, broadcast ONLY to staff_users where role == SUPPORT, status == ONLINE, and injobStatus == InJob.
 	app.OnRecordAfterCreateSuccess("support_tickets").BindFunc(func(e *core.RecordEvent) error {
 		status := strings.ToUpper(strings.TrimSpace(e.Record.GetString("status")))
 		if status != "WAITING_AGENT" {
@@ -480,9 +596,9 @@ func registerEsuuqFcmHooks(app core.App) {
 				return e.Next()
 			}
 		} else {
-			tokens = esuuqLoadAllStaffTokens(app)
+			tokens = esuuqLoadEligibleSupportTokens(app)
 			if len(tokens) == 0 {
-				log.Printf("[FCM] skipped NEW_TICKET id=%s (unassigned and no staff_users fcmToken found)", e.Record.Id)
+				log.Printf("[FCM] skipped NEW_TICKET id=%s (no ONLINE + InJob + SUPPORT staff with fcmToken)", e.Record.Id)
 				return e.Next()
 			}
 		}
@@ -602,49 +718,106 @@ func registerEsuuqFcmHooks(app core.App) {
 		return e.Next()
 	})
 
-	// Shift reminder cron (every minute) + optional protected test endpoint.
+	// Combined 1-minute maintenance & notification cron (single staff_users scan per minute):
+	// 1. Auto-offline staff whose lastSeenAt is older than 3 minutes (and set injobStatus InJob -> OutJob).
+	// 2. Pre-shift reminder 1-5 min before shift start (when shiftReminder == true).
+	// 3. Missed shift today check using today's shift_supports records only (when shiftReminder == true).
 	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
 		se.App.Cron().MustAdd(esuuqShiftCronID, "* * * * *", func() {
-			if sender == nil {
-				return
-			}
-			now := time.Now().In(shiftLoc)
-			nowMin := now.Hour()*60 + now.Minute()
-			today := now.Format("2006-01-02")
+			nowUTC := time.Now().UTC()
+			nowLocal := nowUTC.In(shiftLoc)
+			nowMin := nowLocal.Hour()*60 + nowLocal.Minute()
+			today := nowLocal.Format("2006-01-02")
 
 			staffList, err := se.App.FindAllRecords("staff_users")
 			if err != nil {
-				log.Printf("[FCM] shift reminder failed to load staff_users: %v", err)
+				log.Printf("[FCM] staff cron failed to load staff_users: %v", err)
 				return
 			}
+
+			var startedTodayLoaded bool
+			var startedToday map[string]bool
+			var startedTodayErr error
+
 			for _, staff := range staffList {
-				if !staff.GetBool("shiftReminder") {
-					continue
+				// 1. Offline / lost-connection checker (runs even if FCM sender is nil)
+				status := strings.ToUpper(strings.TrimSpace(staff.GetString("status")))
+				if status == "ONLINE" || status == "BUSY" {
+					if lastSeen, ok := esuuqParseLastSeenUTC(staff); ok && nowUTC.Sub(lastSeen) > esuuqOfflineTimeout {
+						staff.Set("status", "OFFLINE")
+						inJob := strings.TrimSpace(staff.GetString("injobStatus"))
+						changedJob := false
+						if strings.EqualFold(inJob, "InJob") {
+							staff.Set("injobStatus", "OutJob")
+							changedJob = true
+						}
+						if saveErr := se.App.Save(staff); saveErr != nil {
+							log.Printf("[FCM] auto-offline save failed staff=%s: %v", staff.Id, saveErr)
+						} else {
+							log.Printf("[FCM] auto-offline staff=%s (lastSeenAt stale >3m, outJob=%v)", staff.Id, changedJob)
+						}
+					}
 				}
-				startMin, ok := esuuqParseStaffShiftStartMinutes(staff)
-				if !ok {
-					continue
-				}
-				// Minutes remaining until shift start (handles midnight wrap cleanly).
-				diff := (startMin - nowMin + 1440) % 1440
-				if diff < 1 || diff > 5 {
+
+				if sender == nil || !staff.GetBool("shiftReminder") {
 					continue
 				}
 				token := esuuqFirstNonEmpty(staff.GetString("fcmToken"), staff.GetString("fcm_token"))
 				if token == "" {
 					continue
 				}
-				key := fmt.Sprintf("%s:%s:%d", staff.Id, today, startMin)
-				if !shiftCache.shouldSend(key, today) {
+
+				startMin, endMin, hasStart, hasEnd := esuuqParseStaffShiftWindowMinutes(staff)
+				if !hasStart {
 					continue
 				}
 				startLabel := fmt.Sprintf("%02d:%02d", startMin/60, startMin%60)
-				dispatchToToken(token, esuuqPushNotification{
-					EventType:  "SHIFT_REMINDER",
-					Title:      "Shift Starting Soon",
-					Body:       fmt.Sprintf("Your shift starts in %d min (%s). Please get ready to go online.", diff, startLabel),
-					Collection: "staff_users",
-				}, nil)
+
+				// 2. Pre-shift reminder (1-5 minutes before start)
+				diff := (startMin - nowMin + 1440) % 1440
+				if diff >= 1 && diff <= 5 {
+					key := fmt.Sprintf("%s:%s:%d", staff.Id, today, startMin)
+					if shiftCache.shouldSend(key, today) {
+						dispatchToToken(token, esuuqPushNotification{
+							EventType:  "SHIFT_REMINDER",
+							Title:      "Shift Starting Soon",
+							Body:       fmt.Sprintf("Your shift starts in %d min (%s). Please get ready to go online.", diff, startLabel),
+							Collection: "staff_users",
+						}, nil)
+					}
+				}
+
+				// 3. Missed shift today check (only daytime shifts that have already ended today)
+				if hasEnd && endMin > startMin && nowMin >= endMin {
+					missedKey := fmt.Sprintf("missed:%s:%s:%d", staff.Id, today, endMin)
+					if missedShiftCache.hasSent(missedKey, today) {
+						continue
+					}
+					if !startedTodayLoaded {
+						startedToday, startedTodayErr = esuuqLoadShiftStartedToday(se.App, nowLocal)
+						startedTodayLoaded = true
+						if startedTodayErr != nil {
+							log.Printf("[FCM] failed to scan today's shift_supports: %v", startedTodayErr)
+						}
+					}
+					if startedTodayErr != nil {
+						continue
+					}
+					staffCode := strings.ToLower(strings.TrimSpace(staff.GetString("staff_id")))
+					fullName := strings.ToLower(strings.TrimSpace(staff.GetString("fullName")))
+					didStart := startedToday[strings.ToLower(staff.Id)] ||
+						(staffCode != "" && startedToday[staffCode]) ||
+						(fullName != "" && startedToday[fullName])
+					if !didStart && missedShiftCache.shouldSend(missedKey, today) {
+						endLabel := fmt.Sprintf("%02d:%02d", endMin/60, endMin%60)
+						dispatchToToken(token, esuuqPushNotification{
+							EventType:  "MISSED_SHIFT",
+							Title:      "Missed Shift Today",
+							Body:       fmt.Sprintf("You did not start your shift (%s - %s) today.", startLabel, endLabel),
+							Collection: "shift_supports",
+						}, nil)
+					}
+				}
 			}
 		})
 
