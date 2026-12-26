@@ -35,10 +35,12 @@ const (
 	esuuqFcmScope         = "https://www.googleapis.com/auth/firebase.messaging"
 	esuuqTokenURL         = "https://oauth2.googleapis.com/token"
 	esuuqDefaultShiftTZ   = "Africa/Addis_Ababa"
-	esuuqShiftCronID      = "esuuq_shift_reminder"
-	esuuqBusyTimeout      = 4 * time.Minute
-	esuuqOfflineTimeout   = 6 * time.Minute
-	esuuqShiftEndGrace    = 10 * time.Minute
+	esuuqShiftCronID            = "esuuq_shift_reminder"
+	esuuqAutoCleanTicketsCronID = "esuuq_auto_clean_tickets"
+	esuuqBusyTimeout            = 4 * time.Minute
+	esuuqOfflineTimeout         = 6 * time.Minute
+	esuuqShiftEndGrace          = 10 * time.Minute
+	esuuqTicketRetention        = 7 * 24 * time.Hour
 )
 
 var (
@@ -484,6 +486,158 @@ func esuuqAssignedStaffID(ticket *core.Record) string {
 	)
 }
 
+func esuuqCollectStaffMatchIDs(staff *core.Record) []string {
+	if staff == nil {
+		return nil
+	}
+	candidates := []string{
+		strings.TrimSpace(staff.Id),
+		strings.TrimSpace(staff.GetString("staff_id")),
+		strings.TrimSpace(staff.GetString("user")),
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		key := strings.ToLower(c)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, c)
+	}
+	return out
+}
+
+func esuuqEscapeFilterValue(v string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), `'`, `\'`)
+}
+
+func esuuqTicketOwnedByStaff(ticket *core.Record, staffIDs []string) bool {
+	if ticket == nil || len(staffIDs) == 0 {
+		return false
+	}
+	assigned := strings.TrimSpace(esuuqAssignedStaffID(ticket))
+	if assigned == "" {
+		return false
+	}
+	for _, id := range staffIDs {
+		if strings.EqualFold(assigned, id) {
+			return true
+		}
+	}
+	return false
+}
+
+// Finds support_tickets owned by staff (via assignedSupport):
+// - Any ticket with status OPEN is updated to SHIFTOUT.
+// - Returns (convertedFromOpenCount, totalShiftOutTicketsForStaff).
+func esuuqConvertOpenTicketsToShiftOut(app core.App, staff *core.Record) (int, int) {
+	staffIDs := esuuqCollectStaffMatchIDs(staff)
+	if len(staffIDs) == 0 {
+		return 0, 0
+	}
+
+	statusFilter := "(status='OPEN' || status='SHIFTOUT' || status='open' || status='shiftout')"
+	clauses := make([]string, 0, len(staffIDs))
+	for _, id := range staffIDs {
+		clauses = append(clauses, fmt.Sprintf("assignedSupport='%s'", esuuqEscapeFilterValue(id)))
+	}
+	filtered := fmt.Sprintf("(%s) && %s", strings.Join(clauses, " || "), statusFilter)
+
+	tickets, err := app.FindRecordsByFilter("support_tickets", filtered, "", 500, 0)
+	if err != nil {
+		// Fallback in case schema differs on field naming or status casing
+		tickets, err = app.FindRecordsByFilter("support_tickets", statusFilter, "", 500, 0)
+		if err != nil {
+			log.Printf("[FCM] SHIFTOUT ticket scan failed staff=%s: %v", staff.Id, err)
+			return 0, 0
+		}
+	}
+
+	converted := 0
+	totalShiftOut := 0
+	for _, ticket := range tickets {
+		if !esuuqTicketOwnedByStaff(ticket, staffIDs) {
+			continue
+		}
+		st := strings.ToUpper(strings.TrimSpace(ticket.GetString("status")))
+		switch st {
+		case "OPEN":
+			ticket.Set("status", "SHIFTOUT")
+			if saveErr := app.Save(ticket); saveErr != nil {
+				log.Printf("[FCM] failed to mark ticket=%s SHIFTOUT for staff=%s: %v", ticket.Id, staff.Id, saveErr)
+				continue
+			}
+			converted++
+			totalShiftOut++
+			log.Printf("[FCM] ticket=%s updated OPEN -> SHIFTOUT (staff=%s)", ticket.Id, staff.Id)
+		case "SHIFTOUT":
+			totalShiftOut++
+		}
+	}
+	return converted, totalShiftOut
+}
+
+// Deletes support_tickets older than 7 days (along with their child support_chats).
+func esuuqAutoCleanOldTickets(app core.App) {
+	cutoff := time.Now().UTC().Add(-esuuqTicketRetention).Format("2006-01-02 15:04:05.000Z")
+	filter := fmt.Sprintf("created != '' && created < '%s'", cutoff)
+	const batchSize = 200
+	const maxBatches = 25
+
+	deletedTickets := 0
+	deletedChats := 0
+
+	for batch := 0; batch < maxBatches; batch++ {
+		tickets, err := app.FindRecordsByFilter("support_tickets", filter, "created", batchSize, 0)
+		if err != nil {
+			log.Printf("[FCM] auto-clean-tickets query failed: %v", err)
+			return
+		}
+		if len(tickets) == 0 {
+			break
+		}
+
+		deletedInBatch := 0
+		for _, ticket := range tickets {
+			safeID := esuuqEscapeFilterValue(ticket.Id)
+			chatFilter := fmt.Sprintf("ticket='%s'", safeID)
+			chats, chatErr := app.FindRecordsByFilter("support_chats", chatFilter, "", 500, 0)
+			if chatErr != nil {
+				fallbackFilter := fmt.Sprintf("ticketId='%s' || ticket_id='%s'", safeID, safeID)
+				chats, chatErr = app.FindRecordsByFilter("support_chats", fallbackFilter, "", 500, 0)
+			}
+			if chatErr == nil {
+				for _, ch := range chats {
+					if delChatErr := app.Delete(ch); delChatErr != nil {
+						log.Printf("[FCM] auto-clean-tickets failed to delete chat=%s ticket=%s: %v", ch.Id, ticket.Id, delChatErr)
+					} else {
+						deletedChats++
+					}
+				}
+			}
+
+			if delErr := app.Delete(ticket); delErr != nil {
+				log.Printf("[FCM] auto-clean-tickets failed to delete ticket=%s: %v", ticket.Id, delErr)
+				continue
+			}
+			deletedTickets++
+			deletedInBatch++
+		}
+
+		if len(tickets) < batchSize || deletedInBatch == 0 {
+			break
+		}
+	}
+
+	if deletedTickets > 0 || deletedChats > 0 {
+		log.Printf("[FCM] auto-clean-tickets removed tickets=%d chats=%d (older than 7d, cutoff=%s)", deletedTickets, deletedChats, cutoff)
+	}
+}
+
 func esuuqLoadShiftLocation() *time.Location {
 	tzName := esuuqFirstNonEmpty(os.Getenv("SHIFT_TIMEZONE"), esuuqDefaultShiftTZ)
 	loc, err := time.LoadLocation(tzName)
@@ -679,14 +833,21 @@ func registerEsuuqFcmHooks(app core.App) {
 					shiftLoc,
 				)
 				if nowLocal.After(shiftEndTime.Add(esuuqShiftEndGrace)) {
+					convertedOpen, shiftOutTotal := esuuqConvertOpenTicketsToShiftOut(app, e.Record)
 					endLabel := strings.ToLower(nowLocal.Format("3:04pm"))
 					activeShift.Set("endshift", endLabel)
 					activeShift.Set("reasonEndShift", "Time limited")
 					activeShift.Set("updatedBy", "system")
+					activeShift.Set("shiftout_ticket", shiftOutTotal)
 					if saveErr := app.Save(activeShift); saveErr != nil {
 						log.Printf("[FCM] auto-end expired shift failed staff=%s shift=%s: %v", e.Record.Id, activeShift.Id, saveErr)
 					} else {
-						log.Printf("[FCM] auto-end expired shift staff=%s shift=%s endshift=%s reason=Time limited", e.Record.Id, activeShift.Id, endLabel)
+						log.Printf("[FCM] auto-end expired shift staff=%s shift=%s endshift=%s reason=Time limited convertedOpen=%d shiftout_ticket=%d",
+							e.Record.Id, activeShift.Id, endLabel, convertedOpen, shiftOutTotal)
+					}
+					if shiftOutTotal > 0 {
+						currentShiftOutCount := e.Record.GetInt("shiftOutTicketCount")
+						e.Record.Set("shiftOutTicketCount", currentShiftOutCount+shiftOutTotal)
 					}
 					e.Record.Set("injobStatus", "OutJob")
 					return e.Next()
@@ -997,6 +1158,11 @@ func registerEsuuqFcmHooks(app core.App) {
 					}
 				}
 			}
+		})
+
+		// Hourly auto-clean-tickets job: deletes support_tickets older than 7 days (and their child support_chats).
+		se.App.Cron().MustAdd(esuuqAutoCleanTicketsCronID, "0 * * * *", func() {
+			esuuqAutoCleanOldTickets(se.App)
 		})
 
 		se.Router.POST("/api/esuuq/test-push", func(e *core.RequestEvent) error {
