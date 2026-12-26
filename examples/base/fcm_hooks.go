@@ -584,7 +584,7 @@ func esuuqConvertOpenTicketsToShiftOut(app core.App, staff *core.Record) (int, i
 // Deletes support_tickets older than 7 days (along with their child support_chats).
 func esuuqAutoCleanOldTickets(app core.App) {
 	cutoff := time.Now().UTC().Add(-esuuqTicketRetention).Format("2006-01-02 15:04:05.000Z")
-	filter := fmt.Sprintf("created != '' && created < '%s'", cutoff)
+	filter := fmt.Sprintf("created < '%s'", cutoff)
 	const batchSize = 200
 	const maxBatches = 25
 
@@ -635,6 +635,158 @@ func esuuqAutoCleanOldTickets(app core.App) {
 
 	if deletedTickets > 0 || deletedChats > 0 {
 		log.Printf("[FCM] auto-clean-tickets removed tickets=%d chats=%d (older than 7d, cutoff=%s)", deletedTickets, deletedChats, cutoff)
+	}
+}
+
+func esuuqParseMonthNumber(raw string) (time.Month, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(s); err == nil && n >= 1 && n <= 12 {
+		return time.Month(n), true
+	}
+	for _, layout := range []string{"January", "Jan"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Month(), true
+		}
+	}
+	return 0, false
+}
+
+// Parses day/monthly/year fields from a shift_supports record into local midnight.
+func esuuqParseShiftRecordDate(rec *core.Record, loc *time.Location) (time.Time, bool) {
+	if rec == nil {
+		return time.Time{}, false
+	}
+	dayStr := strings.TrimSpace(rec.GetString("day"))
+	monthStr := strings.TrimSpace(rec.GetString("monthly"))
+	yearStr := strings.TrimSpace(rec.GetString("year"))
+	day, errD := strconv.Atoi(dayStr)
+	year, errY := strconv.Atoi(yearStr)
+	month, okM := esuuqParseMonthNumber(monthStr)
+	if errD != nil || errY != nil || !okM || day < 1 || day > 31 || year < 2000 {
+		return time.Time{}, false
+	}
+	return time.Date(year, month, day, 0, 0, 0, 0, loc), true
+}
+
+func esuuqMatchStaffForShift(rec *core.Record, staffList []*core.Record) *core.Record {
+	if rec == nil {
+		return nil
+	}
+	uid := strings.ToLower(strings.TrimSpace(rec.GetString("support_users")))
+	creator := strings.ToLower(strings.TrimSpace(rec.GetString("createdBy")))
+	for _, staff := range staffList {
+		staffKey := strings.ToLower(strings.TrimSpace(staff.Id))
+		staffCode := strings.ToLower(strings.TrimSpace(staff.GetString("staff_id")))
+		fullName := strings.ToLower(strings.TrimSpace(staff.GetString("fullName")))
+		if (staffKey != "" && (uid == staffKey || creator == staffKey)) ||
+			(staffCode != "" && (uid == staffCode || creator == staffCode)) ||
+			(fullName != "" && creator == fullName) {
+			return staff
+		}
+	}
+	return nil
+}
+
+// Evaluates whether an un-ended shift_supports record has expired (past end + 10m grace
+// OR leftover from a previous day so shifts never mix across days).
+func esuuqIsShiftRecordExpired(rec *core.Record, staff *core.Record, shiftDate time.Time, nowLocal time.Time, loc *time.Location) (bool, string) {
+	todayMidnight := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
+	if staff != nil {
+		startMin, endMin, hasStart, hasEnd := esuuqParseStaffShiftWindowMinutes(staff)
+		isOvernight := hasStart && hasEnd && endMin < startMin
+		hasValidEndWindow := hasEnd && (!hasStart || startMin != endMin)
+		if hasValidEndWindow {
+			endDate := shiftDate
+			if isOvernight {
+				endDate = shiftDate.AddDate(0, 0, 1)
+			}
+			shiftEndTime := time.Date(
+				endDate.Year(),
+				endDate.Month(),
+				endDate.Day(),
+				endMin/60,
+				endMin%60,
+				0,
+				0,
+				loc,
+			)
+			if nowLocal.After(shiftEndTime.Add(esuuqShiftEndGrace)) {
+				return true, "Time limited"
+			}
+			return false, ""
+		}
+	}
+	// Fallback when staff has no valid shift window (or staff record is missing):
+	// always close leftover shifts from any previous day before mixing into the next day.
+	if shiftDate.Before(todayMidnight) {
+		return true, "Day rollover auto-end"
+	}
+	return false, ""
+}
+
+// Closes an expired shift_supports record, converts staff's OPEN tickets to SHIFTOUT,
+// updates shiftout_ticket on shift_supports, and updates shiftOutTicketCount + injobStatus on staff_users.
+func esuuqAutoEndShiftRecord(app core.App, staff *core.Record, activeShift *core.Record, nowLocal time.Time, reason string, saveStaff bool) (int, int) {
+	convertedOpen := 0
+	shiftOutTotal := 0
+	if staff != nil {
+		convertedOpen, shiftOutTotal = esuuqConvertOpenTicketsToShiftOut(app, staff)
+	}
+	endLabel := strings.ToLower(nowLocal.Format("3:04pm"))
+	activeShift.Set("endshift", endLabel)
+	activeShift.Set("reasonEndShift", reason)
+	activeShift.Set("updatedBy", "system")
+	activeShift.Set("shiftout_ticket", shiftOutTotal)
+	staffIDLog := "unknown"
+	if staff != nil {
+		staffIDLog = staff.Id
+	}
+	if saveErr := app.Save(activeShift); saveErr != nil {
+		log.Printf("[FCM] auto-end expired shift failed staff=%s shift=%s: %v", staffIDLog, activeShift.Id, saveErr)
+	} else {
+		log.Printf("[FCM] auto-end expired shift staff=%s shift=%s endshift=%s reason=%s convertedOpen=%d shiftout_ticket=%d",
+			staffIDLog, activeShift.Id, endLabel, reason, convertedOpen, shiftOutTotal)
+	}
+	if staff != nil {
+		if shiftOutTotal > 0 {
+			currentShiftOutCount := staff.GetInt("shiftOutTicketCount")
+			staff.Set("shiftOutTicketCount", currentShiftOutCount+shiftOutTotal)
+		}
+		staff.Set("injobStatus", "OutJob")
+		if saveStaff {
+			if staffSaveErr := app.Save(staff); staffSaveErr != nil {
+				log.Printf("[FCM] auto-end staff update failed staff=%s: %v", staff.Id, staffSaveErr)
+			}
+		}
+	}
+	return convertedOpen, shiftOutTotal
+}
+
+// Scans all un-ended shift_supports records (even if staff never come back online)
+// and closes any that are past shift end + 10m grace or left over from a previous day.
+func esuuqSweepExpiredShifts(app core.App, staffList []*core.Record, nowLocal time.Time, loc *time.Location) {
+	openShifts, err := app.FindRecordsByFilter("shift_supports", "startshift != '' && endshift = ''", "", 500, 0)
+	if err != nil {
+		log.Printf("[FCM] expired shift sweep failed: %v", err)
+		return
+	}
+	for _, rec := range openShifts {
+		if strings.TrimSpace(rec.GetString("startshift")) == "" || strings.TrimSpace(rec.GetString("endshift")) != "" {
+			continue
+		}
+		shiftDate, ok := esuuqParseShiftRecordDate(rec, loc)
+		if !ok {
+			continue
+		}
+		staff := esuuqMatchStaffForShift(rec, staffList)
+		expired, reason := esuuqIsShiftRecordExpired(rec, staff, shiftDate, nowLocal, loc)
+		if !expired {
+			continue
+		}
+		esuuqAutoEndShiftRecord(app, staff, rec, nowLocal, reason, true)
 	}
 }
 
@@ -816,42 +968,10 @@ func registerEsuuqFcmHooks(app core.App) {
 		}
 
 		if activeShift != nil {
-			hasValidEndWindow := hasEnd && (!hasStart || startMin != endMin)
-			if hasValidEndWindow {
-				endDate := shiftDate
-				if isOvernight {
-					endDate = shiftDate.AddDate(0, 0, 1)
-				}
-				shiftEndTime := time.Date(
-					endDate.Year(),
-					endDate.Month(),
-					endDate.Day(),
-					endMin/60,
-					endMin%60,
-					0,
-					0,
-					shiftLoc,
-				)
-				if nowLocal.After(shiftEndTime.Add(esuuqShiftEndGrace)) {
-					convertedOpen, shiftOutTotal := esuuqConvertOpenTicketsToShiftOut(app, e.Record)
-					endLabel := strings.ToLower(nowLocal.Format("3:04pm"))
-					activeShift.Set("endshift", endLabel)
-					activeShift.Set("reasonEndShift", "Time limited")
-					activeShift.Set("updatedBy", "system")
-					activeShift.Set("shiftout_ticket", shiftOutTotal)
-					if saveErr := app.Save(activeShift); saveErr != nil {
-						log.Printf("[FCM] auto-end expired shift failed staff=%s shift=%s: %v", e.Record.Id, activeShift.Id, saveErr)
-					} else {
-						log.Printf("[FCM] auto-end expired shift staff=%s shift=%s endshift=%s reason=Time limited convertedOpen=%d shiftout_ticket=%d",
-							e.Record.Id, activeShift.Id, endLabel, convertedOpen, shiftOutTotal)
-					}
-					if shiftOutTotal > 0 {
-						currentShiftOutCount := e.Record.GetInt("shiftOutTicketCount")
-						e.Record.Set("shiftOutTicketCount", currentShiftOutCount+shiftOutTotal)
-					}
-					e.Record.Set("injobStatus", "OutJob")
-					return e.Next()
-				}
+			expired, reason := esuuqIsShiftRecordExpired(activeShift, e.Record, shiftDate, nowLocal, shiftLoc)
+			if expired {
+				esuuqAutoEndShiftRecord(app, e.Record, activeShift, nowLocal, reason, false)
+				return e.Next()
 			}
 			e.Record.Set("injobStatus", "InJob")
 			log.Printf("[FCM] auto-restore InJob staff=%s (active shift %s still within window)", e.Record.Id, activeShift.Id)
@@ -1021,6 +1141,10 @@ func registerEsuuqFcmHooks(app core.App) {
 				return
 			}
 
+			// 0. Close any un-ended shifts past end+10m grace or left over from a previous day,
+			//    even if the staff member never came back online.
+			esuuqSweepExpiredShifts(se.App, staffList, nowLocal, shiftLoc)
+
 			var startedTodayLoaded bool
 			var startedToday map[string]bool
 			var startedTodayErr error
@@ -1159,6 +1283,17 @@ func registerEsuuqFcmHooks(app core.App) {
 				}
 			}
 		})
+
+		// Run an immediate startup sweep so leftover previous-day shifts close right away after restart.
+		go func() {
+			time.Sleep(5 * time.Second)
+			staffList, err := se.App.FindAllRecords("staff_users")
+			if err != nil {
+				log.Printf("[FCM] startup shift sweep failed to load staff_users: %v", err)
+				return
+			}
+			esuuqSweepExpiredShifts(se.App, staffList, time.Now().UTC().In(shiftLoc), shiftLoc)
+		}()
 
 		// Hourly auto-clean-tickets job: deletes support_tickets older than 7 days (and their child support_chats).
 		se.App.Cron().MustAdd(esuuqAutoCleanTicketsCronID, "0 * * * *", func() {
