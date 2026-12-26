@@ -38,6 +38,7 @@ const (
 	esuuqShiftCronID      = "esuuq_shift_reminder"
 	esuuqBusyTimeout      = 4 * time.Minute
 	esuuqOfflineTimeout   = 6 * time.Minute
+	esuuqShiftEndGrace    = 10 * time.Minute
 )
 
 var (
@@ -417,8 +418,8 @@ func esuuqLoadShiftStartedOnDate(app core.App, target time.Time) (map[string]boo
 	return started, nil
 }
 
-// Checks if staff has an open (started and not ended) shift_supports record on the given date.
-func esuuqHasActiveShiftOnDate(app core.App, staff *core.Record, target time.Time) (bool, error) {
+// Finds an open (started and not ended) shift_supports record on the given date.
+func esuuqFindActiveShiftOnDate(app core.App, staff *core.Record, target time.Time) (*core.Record, error) {
 	dayPadded := target.Format("02")
 	dayPlain := strconv.Itoa(target.Day())
 	monthName := target.Format("January")
@@ -432,7 +433,7 @@ func esuuqHasActiveShiftOnDate(app core.App, staff *core.Record, target time.Tim
 
 	records, err := app.FindRecordsByFilter("shift_supports", filter, "", 500, 0)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
 	staffKey := strings.ToLower(strings.TrimSpace(staff.Id))
@@ -452,10 +453,10 @@ func esuuqHasActiveShiftOnDate(app core.App, staff *core.Record, target time.Tim
 			(staffCode != "" && (uid == staffCode || creator == staffCode)) ||
 			(fullName != "" && creator == fullName)
 		if matched {
-			return true, nil
+			return rec, nil
 		}
 	}
-	return false, nil
+	return nil, nil
 }
 
 func esuuqFindTicketRecord(app core.App, ticketID, ticketNumber string) *core.Record {
@@ -619,8 +620,10 @@ func registerEsuuqFcmHooks(app core.App) {
 		}(token, n)
 	}
 
-	// Auto-restore injobStatus -> InJob inside the same DB write when a SUPPORT staff member
-	// reconnects ONLINE after a temporary disconnect while still having an un-ended shift.
+	// Reconcile injobStatus when a SUPPORT staff member comes back ONLINE while injobStatus != InJob:
+	// 1) If scheduled shift end time is older than 10 minutes past now, close shift_supports
+	//    (endshift = current time, reasonEndShift = "Time limited") and keep injobStatus = OutJob.
+	// 2) Otherwise (shift end not older than 10 minutes, or no end window), restore injobStatus = InJob.
 	app.OnRecordUpdate("staff_users").BindFunc(func(e *core.RecordEvent) error {
 		if e.Record == nil {
 			return e.Next()
@@ -636,27 +639,61 @@ func registerEsuuqFcmHooks(app core.App) {
 		}
 
 		nowLocal := time.Now().UTC().In(shiftLoc)
-		hasActiveShift, err := esuuqHasActiveShiftOnDate(app, e.Record, nowLocal)
+		startMin, endMin, hasStart, hasEnd := esuuqParseStaffShiftWindowMinutes(e.Record)
+		isOvernight := hasStart && hasEnd && endMin < startMin
+
+		shiftDate := nowLocal
+		activeShift, err := esuuqFindActiveShiftOnDate(app, e.Record, nowLocal)
 		if err != nil {
 			log.Printf("[FCM] active shift check failed staff=%s: %v", e.Record.Id, err)
 			return e.Next()
 		}
-		if !hasActiveShift {
-			startMin, endMin, hasStart, hasEnd := esuuqParseStaffShiftWindowMinutes(e.Record)
-			nowMin := nowLocal.Hour()*60 + nowLocal.Minute()
-			if hasStart && hasEnd && endMin < startMin && nowMin < endMin {
-				hasYesterday, yErr := esuuqHasActiveShiftOnDate(app, e.Record, nowLocal.AddDate(0, 0, -1))
-				if yErr != nil {
-					log.Printf("[FCM] overnight active shift check failed staff=%s: %v", e.Record.Id, yErr)
-					return e.Next()
-				}
-				hasActiveShift = hasYesterday
+		if activeShift == nil && isOvernight {
+			yesterday := nowLocal.AddDate(0, 0, -1)
+			yShift, yErr := esuuqFindActiveShiftOnDate(app, e.Record, yesterday)
+			if yErr != nil {
+				log.Printf("[FCM] overnight active shift check failed staff=%s: %v", e.Record.Id, yErr)
+				return e.Next()
+			}
+			if yShift != nil {
+				activeShift = yShift
+				shiftDate = yesterday
 			}
 		}
 
-		if hasActiveShift {
+		if activeShift != nil {
+			hasValidEndWindow := hasEnd && (!hasStart || startMin != endMin)
+			if hasValidEndWindow {
+				endDate := shiftDate
+				if isOvernight {
+					endDate = shiftDate.AddDate(0, 0, 1)
+				}
+				shiftEndTime := time.Date(
+					endDate.Year(),
+					endDate.Month(),
+					endDate.Day(),
+					endMin/60,
+					endMin%60,
+					0,
+					0,
+					shiftLoc,
+				)
+				if nowLocal.After(shiftEndTime.Add(esuuqShiftEndGrace)) {
+					endLabel := strings.ToLower(nowLocal.Format("3:04pm"))
+					activeShift.Set("endshift", endLabel)
+					activeShift.Set("reasonEndShift", "Time limited")
+					activeShift.Set("updatedBy", "system")
+					if saveErr := app.Save(activeShift); saveErr != nil {
+						log.Printf("[FCM] auto-end expired shift failed staff=%s shift=%s: %v", e.Record.Id, activeShift.Id, saveErr)
+					} else {
+						log.Printf("[FCM] auto-end expired shift staff=%s shift=%s endshift=%s reason=Time limited", e.Record.Id, activeShift.Id, endLabel)
+					}
+					e.Record.Set("injobStatus", "OutJob")
+					return e.Next()
+				}
+			}
 			e.Record.Set("injobStatus", "InJob")
-			log.Printf("[FCM] auto-restore InJob staff=%s (active shift found on reconnect)", e.Record.Id)
+			log.Printf("[FCM] auto-restore InJob staff=%s (active shift %s still within window)", e.Record.Id, activeShift.Id)
 		}
 		return e.Next()
 	})
