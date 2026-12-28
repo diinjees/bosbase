@@ -37,10 +37,11 @@ const (
 	esuuqDefaultShiftTZ   = "Africa/Addis_Ababa"
 	esuuqShiftCronID            = "esuuq_shift_reminder"
 	esuuqAutoCleanTicketsCronID = "esuuq_auto_clean_tickets"
-	esuuqBusyTimeout            = 4 * time.Minute
-	esuuqOfflineTimeout         = 6 * time.Minute
+	esuuqBusyTimeout            = 5 * time.Minute
+	esuuqOfflineTimeout         = 8 * time.Minute
 	esuuqShiftEndGrace          = 10 * time.Minute
 	esuuqTicketRetention        = 7 * 24 * time.Hour
+	esuuqStatsCacheTTL          = 60 * time.Second
 )
 
 var (
@@ -1120,8 +1121,8 @@ func registerEsuuqFcmHooks(app core.App) {
 
 	// Combined 1-minute maintenance & notification cron (single staff_users scan per minute):
 	// 1. Two-stage auto-status checker based on lastSeenAt:
-	//    - ONLINE older than 4 minutes -> BUSY
-	//    - BUSY older than 6 minutes -> OFFLINE (and set injobStatus InJob or empty -> OutJob).
+	//    - ONLINE older than 5 minutes -> BUSY
+	//    - BUSY older than 8 minutes -> OFFLINE (and set injobStatus InJob or empty -> OutJob).
 	// 2. Pre-shift reminder 1-5 min before shift start (when shiftReminder == true).
 	// 3. Missed shift check for daytime and overnight shifts.
 	//    Dedupe stamps are saved on staff_users (lastShiftReminderDate / lastMissedShiftDate) in PostgreSQL.
@@ -1165,7 +1166,7 @@ func registerEsuuqFcmHooks(app core.App) {
 							if saveErr := se.App.Save(staff); saveErr != nil {
 								log.Printf("[FCM] auto-busy save failed staff=%s: %v", staff.Id, saveErr)
 							} else {
-								log.Printf("[FCM] auto-busy staff=%s (lastSeenAt stale >4m)", staff.Id)
+								log.Printf("[FCM] auto-busy staff=%s (lastSeenAt stale >5m)", staff.Id)
 							}
 						}
 					case "BUSY":
@@ -1180,7 +1181,7 @@ func registerEsuuqFcmHooks(app core.App) {
 							if saveErr := se.App.Save(staff); saveErr != nil {
 								log.Printf("[FCM] auto-offline save failed staff=%s: %v", staff.Id, saveErr)
 							} else {
-								log.Printf("[FCM] auto-offline staff=%s (lastSeenAt stale >6m, outJob=%v)", staff.Id, changedJob)
+								log.Printf("[FCM] auto-offline staff=%s (lastSeenAt stale >8m, outJob=%v)", staff.Id, changedJob)
 							}
 						}
 					}
@@ -1284,9 +1285,10 @@ func registerEsuuqFcmHooks(app core.App) {
 			}
 		})
 
-		// Run an immediate startup sweep so leftover previous-day shifts close right away after restart.
+		// Run an immediate startup index check and shift sweep so queries stay fast and leftover shifts close right away.
 		go func() {
 			time.Sleep(5 * time.Second)
+			esuuqEnsurePerformanceIndexes(se.App)
 			staffList, err := se.App.FindAllRecords("staff_users")
 			if err != nil {
 				log.Printf("[FCM] startup shift sweep failed to load staff_users: %v", err)
@@ -1298,6 +1300,20 @@ func registerEsuuqFcmHooks(app core.App) {
 		// Hourly auto-clean-tickets job: deletes support_tickets older than 7 days (and their child support_chats).
 		se.App.Cron().MustAdd(esuuqAutoCleanTicketsCronID, "0 * * * *", func() {
 			esuuqAutoCleanOldTickets(se.App)
+		})
+
+		// Cached single-flight platform stats endpoint for Support Command Center (staff_users only).
+		// Serves 200+ concurrent staff from memory for 60s instead of running 12 parallel count queries per staff tap.
+		statsCache := &esuuqPlatformStatsCache{}
+		se.Router.GET("/api/esuuq/stats", func(e *core.RequestEvent) error {
+			if e.Auth == nil || e.Auth.Collection() == nil || e.Auth.Collection().Name != "staff_users" {
+				return e.JSON(http.StatusUnauthorized, map[string]any{"ok": false, "error": "Unauthorized"})
+			}
+			payload, ok := statsCache.getOrLoad(se.App)
+			if !ok {
+				return e.JSON(http.StatusInternalServerError, map[string]any{"ok": false, "error": "Unable to load platform statistics"})
+			}
+			return e.JSON(http.StatusOK, payload)
 		})
 
 		se.Router.POST("/api/esuuq/test-push", func(e *core.RequestEvent) error {
@@ -1338,4 +1354,128 @@ func registerEsuuqFcmHooks(app core.App) {
 		})
 		return se.Next()
 	})
+}
+
+type esuuqPlatformStatsCache struct {
+	mu       sync.Mutex
+	payload  map[string]any
+	cachedAt time.Time
+}
+
+func (c *esuuqPlatformStatsCache) getOrLoad(app core.App) (map[string]any, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.payload != nil && time.Since(c.cachedAt) < esuuqStatsCacheTTL {
+		return c.payload, true
+	}
+
+	var platformUsersTotal, buyersTotal, buyersVerified int64
+	var sellersTotal, sellersVerified int64
+	var deliveriesTotal, deliveriesVerified int64
+	var totalProducts int64
+	var ordersTotal, ordersCompleted, ordersCancelled, ordersMoneyBack int64
+	anyOK := false
+
+	if err := app.DB().NewQuery(`
+		SELECT
+			COALESCE(SUM(CASE WHEN COALESCE([[role]], '') != 'SUPPORT' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN [[role]] = 'BUYER' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN [[role]] = 'BUYER' AND LOWER(COALESCE(CAST([[isApproved]] AS TEXT), '')) IN ('approved', 'true') THEN 1 ELSE 0 END), 0)
+		FROM [[users]]
+	`).Row(&platformUsersTotal, &buyersTotal, &buyersVerified); err != nil {
+		log.Printf("[STATS] users query failed: %v", err)
+	} else {
+		anyOK = true
+	}
+
+	if err := app.DB().NewQuery(`
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN LOWER(COALESCE([[sellerVerification]], '')) = 'approved' THEN 1 ELSE 0 END), 0)
+		FROM [[seller_profiles]]
+	`).Row(&sellersTotal, &sellersVerified); err != nil {
+		log.Printf("[STATS] seller_profiles query failed: %v", err)
+	} else {
+		anyOK = true
+	}
+
+	if err := app.DB().NewQuery(`
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN LOWER(COALESCE([[deliveryVerification]], '')) = 'approved' THEN 1 ELSE 0 END), 0)
+		FROM [[delivery_profiles]]
+	`).Row(&deliveriesTotal, &deliveriesVerified); err != nil {
+		log.Printf("[STATS] delivery_profiles query failed: %v", err)
+	} else {
+		anyOK = true
+	}
+
+	if err := app.DB().NewQuery(`SELECT COUNT(*) FROM [[products]]`).Row(&totalProducts); err != nil {
+		log.Printf("[STATS] products query failed: %v", err)
+	} else {
+		anyOK = true
+	}
+
+	if err := app.DB().NewQuery(`
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN UPPER(COALESCE([[status]], '')) IN ('COMPLETED', 'DELIVERED') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN UPPER(COALESCE([[status]], '')) IN ('CANCELLED', 'CANCELED') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN UPPER(COALESCE([[status]], '')) IN ('MONEYBACK', 'MONEY_BACK', 'REFUNDED') THEN 1 ELSE 0 END), 0)
+		FROM [[orders]]
+	`).Row(&ordersTotal, &ordersCompleted, &ordersCancelled, &ordersMoneyBack); err != nil {
+		log.Printf("[STATS] orders query failed: %v", err)
+	} else {
+		anyOK = true
+	}
+
+	if !anyOK {
+		if c.payload != nil {
+			return c.payload, true
+		}
+		return nil, false
+	}
+
+	payload := map[string]any{
+		"ok":                 true,
+		"platformUsersTotal": platformUsersTotal,
+		"buyersTotal":        buyersTotal,
+		"buyersVerified":     buyersVerified,
+		"sellersTotal":       sellersTotal,
+		"sellersVerified":    sellersVerified,
+		"deliveriesTotal":    deliveriesTotal,
+		"deliveriesVerified": deliveriesVerified,
+		"totalProducts":      totalProducts,
+		"ordersTotal":        ordersTotal,
+		"ordersCompleted":    ordersCompleted,
+		"ordersCancelled":    ordersCancelled,
+		"ordersMoneyBack":    ordersMoneyBack,
+		"cachedAt":           time.Now().UTC().Format(time.RFC3339),
+	}
+	c.payload = payload
+	c.cachedAt = time.Now()
+	return payload, true
+}
+
+func esuuqEnsurePerformanceIndexes(app core.App) {
+	stmts := []struct {
+		name string
+		sql  string
+	}{
+		{"idx_support_tickets_status_assigned", `CREATE INDEX IF NOT EXISTS [[idx_support_tickets_status_assigned]] ON [[support_tickets]] ([[status]], [[assignedSupport]])`},
+		{"idx_support_tickets_created", `CREATE INDEX IF NOT EXISTS [[idx_support_tickets_created]] ON [[support_tickets]] ([[created]])`},
+		{"idx_support_chats_ticket", `CREATE INDEX IF NOT EXISTS [[idx_support_chats_ticket]] ON [[support_chats]] ([[ticket]])`},
+		{"idx_shift_supports_user_day_year", `CREATE INDEX IF NOT EXISTS [[idx_shift_supports_user_day_year]] ON [[shift_supports]] ([[support_users]], [[day]], [[year]])`},
+		{"idx_staff_users_last_seen_at", `CREATE INDEX IF NOT EXISTS [[idx_staff_users_last_seen_at]] ON [[staff_users]] ([[lastSeenAt]])`},
+		{"idx_seller_profiles_verification", `CREATE INDEX IF NOT EXISTS [[idx_seller_profiles_verification]] ON [[seller_profiles]] ([[sellerVerification]])`},
+		{"idx_delivery_profiles_verification", `CREATE INDEX IF NOT EXISTS [[idx_delivery_profiles_verification]] ON [[delivery_profiles]] ([[deliveryVerification]])`},
+		{"idx_users_role_approved", `CREATE INDEX IF NOT EXISTS [[idx_users_role_approved]] ON [[users]] ([[role]], [[isApproved]])`},
+	}
+	for _, s := range stmts {
+		if _, err := app.DB().NewQuery(s.sql).Execute(); err != nil {
+			log.Printf("[INDEX] skipped %s: %v", s.name, err)
+		}
+	}
+	log.Printf("[INDEX] startup index check complete (%d indexes)", len(stmts))
 }
