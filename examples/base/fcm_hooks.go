@@ -42,11 +42,14 @@ const (
 	esuuqShiftEndGrace          = 10 * time.Minute
 	esuuqTicketRetention        = 7 * 24 * time.Hour
 	esuuqStatsCacheTTL          = 60 * time.Second
+	esuuqFcmMaxWorkers          = 16
+	esuuqFcmBroadcastTimeout    = 45 * time.Second
 )
 
 var (
-	esuuqShiftSplitRe = regexp.MustCompile(`(?i)\s*[-–—]\s*|\s+to\s+`)
-	esuuqShiftTimeRe  = regexp.MustCompile(`(?i)^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$`)
+	esuuqShiftSplitRe   = regexp.MustCompile(`(?i)\s*[-–—]\s*|\s+to\s+`)
+	esuuqShiftTimeRe    = regexp.MustCompile(`(?i)^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$`)
+	esuuqSafeRecordIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 )
 
 type esuuqServiceAccount struct {
@@ -153,7 +156,15 @@ func newEsuuqFcmSenderFromEnv() (*esuuqFcmSender, error) {
 	}
 
 	return &esuuqFcmSender{
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        32,
+				MaxIdleConnsPerHost: 32,
+				MaxConnsPerHost:     32,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		},
 		sa:         &sa,
 		privateKey: rsaKey,
 		projectID:  projectID,
@@ -228,14 +239,76 @@ func (s *esuuqFcmSender) getAccessToken(ctx context.Context) (string, error) {
 	return s.accessToken, nil
 }
 
-func (s *esuuqFcmSender) sendBatch(ctx context.Context, tokens []string, n esuuqPushNotification) (sent int, failed int, errs []string) {
+func esuuqIsDeadFcmTokenError(statusCode int, body string) bool {
+	upper := strings.ToUpper(body)
+	if strings.Contains(upper, "UNREGISTERED") {
+		return true
+	}
+	if statusCode == http.StatusNotFound || statusCode == http.StatusGone {
+		return true
+	}
+	if statusCode == http.StatusBadRequest && strings.Contains(upper, "REGISTRATION TOKEN") && strings.Contains(upper, "INVALID") {
+		return true
+	}
+	return false
+}
+
+func esuuqClearDeadFcmTokens(app core.App, deadTokens []string) {
+	if len(deadTokens) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(deadTokens))
+	cleared := 0
+	for _, raw := range deadTokens {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		if _, exists := seen[tok]; exists {
+			continue
+		}
+		seen[tok] = struct{}{}
+
+		escaped := esuuqEscapeFilterValue(tok)
+		recs, err := app.FindRecordsByFilter("staff_users", fmt.Sprintf("fcmToken='%s'", escaped), "", 10, 0)
+		if err != nil || len(recs) == 0 {
+			if altRecs, altErr := app.FindRecordsByFilter("staff_users", fmt.Sprintf("fcm_token='%s'", escaped), "", 10, 0); altErr == nil {
+				recs = altRecs
+			}
+		}
+		for _, rec := range recs {
+			changed := false
+			if strings.TrimSpace(rec.GetString("fcmToken")) == tok {
+				rec.Set("fcmToken", "")
+				changed = true
+			}
+			if strings.TrimSpace(rec.GetString("fcm_token")) == tok {
+				rec.Set("fcm_token", "")
+				changed = true
+			}
+			if !changed {
+				continue
+			}
+			if saveErr := app.Save(rec); saveErr != nil {
+				log.Printf("[FCM] failed to clear dead fcmToken staff=%s: %v", rec.Id, saveErr)
+			} else {
+				cleared++
+			}
+		}
+	}
+	if cleared > 0 {
+		log.Printf("[FCM] cleared %d dead/unregistered fcmToken(s)", cleared)
+	}
+}
+
+func (s *esuuqFcmSender) sendBatch(ctx context.Context, tokens []string, n esuuqPushNotification) (sent int, failed int, deadTokens []string, errs []string) {
 	if len(tokens) == 0 {
-		return 0, 0, nil
+		return 0, 0, nil, nil
 	}
 
 	accessToken, err := s.getAccessToken(ctx)
 	if err != nil {
-		return 0, len(tokens), []string{err.Error()}
+		return 0, len(tokens), nil, []string{err.Error()}
 	}
 
 	endpoint := fmt.Sprintf("https://fcm.googleapis.com/v1/projects/%s/messages:send", s.projectID)
@@ -261,56 +334,102 @@ func (s *esuuqFcmSender) sendBatch(ctx context.Context, tokens []string, n esuuq
 	if strings.TrimSpace(n.ChatID) != "" {
 		dataMap["chat_id"] = strings.TrimSpace(n.ChatID)
 	}
-	for _, tok := range tokens {
-		payload := map[string]any{
-			"message": map[string]any{
-				"token": tok,
-				"notification": map[string]string{
-					"title": n.Title,
-					"body":  n.Body,
-				},
-				"data": dataMap,
-				"android": map[string]any{
-					"priority": "HIGH",
-					"notification": map[string]any{
-						"tag":                     notifTag,
-						"channel_id":              esuuqFcmChannelID,
-						"default_sound":           true,
-						"default_vibrate_timings": true,
-						"sound":                   "default",
-						"notification_priority":   "PRIORITY_MAX",
-					},
-				},
-			},
-		}
 
-		buf, _ := json.Marshal(payload)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(buf))
-		if err != nil {
-			failed++
-			errs = append(errs, err.Error())
-			continue
-		}
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := s.httpClient.Do(req)
-		if err != nil {
-			failed++
-			errs = append(errs, err.Error())
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		resp.Body.Close()
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			sent++
-		} else {
-			failed++
-			errs = append(errs, fmt.Sprintf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
-		}
+	workerCount := esuuqFcmMaxWorkers
+	if len(tokens) < workerCount {
+		workerCount = len(tokens)
 	}
-	return sent, failed, errs
+
+	jobs := make(chan string, len(tokens))
+	for _, tok := range tokens {
+		jobs <- tok
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(workerCount)
+	for i := 0; i < workerCount; i++ {
+		go func() {
+			defer wg.Done()
+			for tok := range jobs {
+				if ctx.Err() != nil {
+					mu.Lock()
+					failed++
+					errs = append(errs, ctx.Err().Error())
+					mu.Unlock()
+					continue
+				}
+				payload := map[string]any{
+					"message": map[string]any{
+						"token": tok,
+						"notification": map[string]string{
+							"title": n.Title,
+							"body":  n.Body,
+						},
+						"data": dataMap,
+						"android": map[string]any{
+							"priority": "HIGH",
+							"notification": map[string]any{
+								"tag":                     notifTag,
+								"channel_id":              esuuqFcmChannelID,
+								"default_sound":           true,
+								"default_vibrate_timings": true,
+								"sound":                   "default",
+								"notification_priority":   "PRIORITY_MAX",
+							},
+						},
+					},
+				}
+
+				buf, _ := json.Marshal(payload)
+				reqCtx, reqCancel := context.WithTimeout(ctx, 10*time.Second)
+				req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(buf))
+				if err != nil {
+					reqCancel()
+					mu.Lock()
+					failed++
+					errs = append(errs, err.Error())
+					mu.Unlock()
+					continue
+				}
+				req.Header.Set("Authorization", "Bearer "+accessToken)
+				req.Header.Set("Content-Type", "application/json")
+
+				resp, err := s.httpClient.Do(req)
+				if err != nil {
+					reqCancel()
+					mu.Lock()
+					failed++
+					errs = append(errs, err.Error())
+					mu.Unlock()
+					continue
+				}
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+				resp.Body.Close()
+				reqCancel()
+
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					mu.Lock()
+					sent++
+					mu.Unlock()
+				} else {
+					bodyStr := strings.TrimSpace(string(body))
+					mu.Lock()
+					failed++
+					if esuuqIsDeadFcmTokenError(resp.StatusCode, bodyStr) {
+						deadTokens = append(deadTokens, tok)
+					}
+					if len(errs) < 10 {
+						errs = append(errs, fmt.Sprintf("status %d: %s", resp.StatusCode, bodyStr))
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return sent, failed, deadTokens, errs
 }
 
 func esuuqLoadStaffTokenByID(app core.App, staffID string) string {
@@ -349,13 +468,56 @@ func esuuqLoadAllStaffTokens(app core.App) []string {
 	return tokens
 }
 
+func esuuqFindRecordsPaginated(app core.App, collection, filter, sort string, pageSize, maxPages int) ([]*core.Record, error) {
+	if pageSize <= 0 {
+		pageSize = 200
+	}
+	if maxPages <= 0 {
+		maxPages = 25
+	}
+	var all []*core.Record
+	for page := 0; page < maxPages; page++ {
+		chunk, err := app.FindRecordsByFilter(collection, filter, sort, pageSize, page*pageSize)
+		if err != nil {
+			if page == 0 {
+				return nil, err
+			}
+			log.Printf("[FCM] paginated scan %s stopped at page=%d: %v", collection, page, err)
+			break
+		}
+		all = append(all, chunk...)
+		if len(chunk) < pageSize {
+			break
+		}
+	}
+	return all, nil
+}
+
 // Loads tokens only for active on-duty support staff:
 // role == SUPPORT, staffStatus == ONLINE, injobStatus == InJob.
 func esuuqLoadEligibleSupportTokens(app core.App) []string {
-	records, err := app.FindAllRecords("staff_users")
+	records, err := esuuqFindRecordsPaginated(
+		app,
+		"staff_users",
+		"role='SUPPORT' && staffStatus='ONLINE' && injobStatus='InJob' && fcmToken!=''",
+		"",
+		200,
+		25,
+	)
 	if err != nil {
-		log.Printf("[FCM] failed to read staff_users: %v", err)
-		return nil
+		// Fallback if schema differs slightly (e.g. legacy status/fcm_token fields).
+		records, err = esuuqFindRecordsPaginated(
+			app,
+			"staff_users",
+			"role='SUPPORT' && injobStatus='InJob'",
+			"",
+			200,
+			25,
+		)
+		if err != nil {
+			log.Printf("[FCM] failed to query eligible staff_users: %v", err)
+			return nil
+		}
 	}
 
 	seen := make(map[string]struct{}, len(records))
@@ -422,7 +584,7 @@ func esuuqLoadShiftStartedOnDate(app core.App, target time.Time) (map[string]boo
 	}
 	filter := fmt.Sprintf("%s && monthly='%s' && year='%s'", dayFilter, monthName, yearStr)
 
-	records, err := app.FindRecordsByFilter("shift_supports", filter, "", 500, 0)
+	records, err := esuuqFindRecordsPaginated(app, "shift_supports", filter, "", 200, 25)
 	if err != nil {
 		return nil, err
 	}
@@ -453,16 +615,41 @@ func esuuqFindActiveShiftOnDate(app core.App, staff *core.Record, target time.Ti
 	if dayPlain != dayPadded {
 		dayFilter = fmt.Sprintf("(day='%s' || day='%s')", dayPadded, dayPlain)
 	}
-	filter := fmt.Sprintf("%s && monthly='%s' && year='%s'", dayFilter, monthName, yearStr)
+	staffKey := strings.TrimSpace(staff.Id)
+	staffCode := strings.TrimSpace(staff.GetString("staff_id"))
+	fullName := strings.TrimSpace(staff.GetString("fullName"))
 
-	records, err := app.FindRecordsByFilter("shift_supports", filter, "", 500, 0)
-	if err != nil {
-		return nil, err
+	ownerClauses := make([]string, 0, 4)
+	if staffKey != "" {
+		esc := esuuqEscapeFilterValue(staffKey)
+		ownerClauses = append(ownerClauses, fmt.Sprintf("support_users='%s'", esc), fmt.Sprintf("createdBy='%s'", esc))
+	}
+	if staffCode != "" {
+		esc := esuuqEscapeFilterValue(staffCode)
+		ownerClauses = append(ownerClauses, fmt.Sprintf("support_users='%s'", esc), fmt.Sprintf("createdBy='%s'", esc))
+	}
+	if fullName != "" {
+		esc := esuuqEscapeFilterValue(fullName)
+		ownerClauses = append(ownerClauses, fmt.Sprintf("createdBy='%s'", esc))
+	}
+	baseFilter := fmt.Sprintf("%s && monthly='%s' && year='%s' && startshift!='' && endshift=''", dayFilter, monthName, yearStr)
+	scopedFilter := baseFilter
+	if len(ownerClauses) > 0 {
+		scopedFilter = fmt.Sprintf("%s && (%s)", baseFilter, strings.Join(ownerClauses, " || "))
 	}
 
-	staffKey := strings.ToLower(strings.TrimSpace(staff.Id))
-	staffCode := strings.ToLower(strings.TrimSpace(staff.GetString("staff_id")))
-	fullName := strings.ToLower(strings.TrimSpace(staff.GetString("fullName")))
+	records, err := esuuqFindRecordsPaginated(app, "shift_supports", scopedFilter, "", 50, 5)
+	if err != nil {
+		// Fallback to date-scoped query without owner clause if schema differs.
+		records, err = esuuqFindRecordsPaginated(app, "shift_supports", baseFilter, "", 200, 25)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	staffKeyLower := strings.ToLower(staffKey)
+	staffCodeLower := strings.ToLower(staffCode)
+	fullNameLower := strings.ToLower(fullName)
 
 	for _, rec := range records {
 		if strings.TrimSpace(rec.GetString("startshift")) == "" {
@@ -473,9 +660,9 @@ func esuuqFindActiveShiftOnDate(app core.App, staff *core.Record, target time.Ti
 		}
 		uid := strings.ToLower(strings.TrimSpace(rec.GetString("support_users")))
 		creator := strings.ToLower(strings.TrimSpace(rec.GetString("createdBy")))
-		matched := (staffKey != "" && (uid == staffKey || creator == staffKey)) ||
-			(staffCode != "" && (uid == staffCode || creator == staffCode)) ||
-			(fullName != "" && creator == fullName)
+		matched := (staffKeyLower != "" && (uid == staffKeyLower || creator == staffKeyLower)) ||
+			(staffCodeLower != "" && (uid == staffCodeLower || creator == staffCodeLower)) ||
+			(fullNameLower != "" && creator == fullNameLower)
 		if matched {
 			return rec, nil
 		}
@@ -790,7 +977,7 @@ func esuuqAutoEndShiftRecord(app core.App, staff *core.Record, activeShift *core
 // Scans all un-ended shift_supports records (even if staff never come back online)
 // and closes any that are past shift end + 10m grace or left over from a previous day.
 func esuuqSweepExpiredShifts(app core.App, staffList []*core.Record, nowLocal time.Time, loc *time.Location) {
-	openShifts, err := app.FindRecordsByFilter("shift_supports", "startshift != '' && endshift = ''", "", 500, 0)
+	openShifts, err := esuuqFindRecordsPaginated(app, "shift_supports", "startshift != '' && endshift = ''", "", 200, 25)
 	if err != nil {
 		log.Printf("[FCM] expired shift sweep failed: %v", err)
 		return
@@ -936,7 +1123,10 @@ func registerEsuuqFcmHooks(app core.App) {
 		go func(tok string, notif esuuqPushNotification) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			sent, failed, errs := sender.sendBatch(ctx, []string{tok}, notif)
+			sent, failed, deadTokens, errs := sender.sendBatch(ctx, []string{tok}, notif)
+			if len(deadTokens) > 0 {
+				esuuqClearDeadFcmTokens(app, deadTokens)
+			}
 			if failed > 0 {
 				log.Printf("[FCM] %s ticket=%s sent=%d failed=%d errors=%v", notif.EventType, notif.TicketNumber, sent, failed, errs)
 				return
@@ -947,6 +1137,63 @@ func registerEsuuqFcmHooks(app core.App) {
 			}
 		}(token, n)
 	}
+
+	// Atomic server-side ticket claim lock for 200+ concurrent staff.
+	// Prevents two agents who tap Accept simultaneously from overwriting each other's claim.
+	app.OnRecordUpdateRequest("support_tickets").BindFunc(func(e *core.RecordRequestEvent) error {
+		if e.Record == nil || e.Auth == nil || e.Auth.Collection() == nil || e.Auth.Collection().Name != "staff_users" {
+			return e.Next()
+		}
+		newAssigned := strings.TrimSpace(esuuqAssignedStaffID(e.Record))
+		if newAssigned == "" {
+			return e.Next()
+		}
+		if !esuuqSafeRecordIDRe.MatchString(e.Record.Id) || !esuuqSafeRecordIDRe.MatchString(newAssigned) {
+			return e.Next()
+		}
+		existing, err := e.App.FindRecordById("support_tickets", e.Record.Id)
+		if err != nil || existing == nil {
+			return e.Next()
+		}
+		existingAssigned := strings.TrimSpace(esuuqAssignedStaffID(existing))
+		existingStatus := strings.ToUpper(strings.TrimSpace(existing.GetString("status")))
+		if existingAssigned != "" && !strings.EqualFold(existingAssigned, newAssigned) {
+			return e.JSON(http.StatusConflict, map[string]any{
+				"status":  http.StatusConflict,
+				"message": "This ticket was already accepted by another agent.",
+				"data":    map[string]any{},
+			})
+		}
+		if existingAssigned == "" {
+			if existingStatus == "RESOLVED" || existingStatus == "CLOSED" || existingStatus == "SHIFTOUT" {
+				return e.JSON(http.StatusConflict, map[string]any{
+					"status":  http.StatusConflict,
+					"message": "This ticket is no longer available.",
+					"data":    map[string]any{},
+				})
+			}
+			// Atomic conditional UPDATE in Postgres: exactly one concurrent claim wins.
+			sqlStmt := fmt.Sprintf(
+				`UPDATE [[support_tickets]] SET [[assignedSupport]] = '%s' WHERE [[id]] = '%s' AND (COALESCE([[assignedSupport]], '') = '' OR [[assignedSupport]] = '%s') AND UPPER(COALESCE([[status]], '')) NOT IN ('RESOLVED', 'CLOSED', 'SHIFTOUT')`,
+				newAssigned,
+				e.Record.Id,
+				newAssigned,
+			)
+			res, execErr := e.App.DB().NewQuery(sqlStmt).Execute()
+			if execErr != nil {
+				log.Printf("[FCM] atomic claim check skipped ticket=%s: %v", e.Record.Id, execErr)
+			} else if res != nil {
+				if rows, rErr := res.RowsAffected(); rErr == nil && rows == 0 {
+					return e.JSON(http.StatusConflict, map[string]any{
+						"status":  http.StatusConflict,
+						"message": "This ticket was already accepted by another agent.",
+						"data":    map[string]any{},
+					})
+				}
+			}
+		}
+		return e.Next()
+	})
 
 	// Reconcile injobStatus when a SUPPORT staff member comes back ONLINE while injobStatus != InJob:
 	// 1) If scheduled shift end time is older than 10 minutes past now, close shift_supports
@@ -1042,11 +1289,14 @@ func registerEsuuqFcmHooks(app core.App) {
 		}
 		if sender != nil {
 			go func(toks []string, n esuuqPushNotification) {
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), esuuqFcmBroadcastTimeout)
 				defer cancel()
-				sent, failed, errs := sender.sendBatch(ctx, toks, n)
+				sent, failed, deadTokens, errs := sender.sendBatch(ctx, toks, n)
+				if len(deadTokens) > 0 {
+					esuuqClearDeadFcmTokens(app, deadTokens)
+				}
 				if failed > 0 {
-					log.Printf("[FCM] %s ticket=%s sent=%d failed=%d errors=%v", n.EventType, n.TicketNumber, sent, failed, errs)
+					log.Printf("[FCM] %s ticket=%s sent=%d failed=%d dead=%d errors=%v", n.EventType, n.TicketNumber, sent, failed, len(deadTokens), errs)
 				} else {
 					log.Printf("[FCM] %s ticket=%s sent=%d", n.EventType, n.TicketNumber, sent)
 				}
@@ -1361,17 +1611,21 @@ func registerEsuuqFcmHooks(app core.App) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			sent, failed, errs := sender.sendBatch(ctx, tokens, esuuqPushNotification{
+			sent, failed, deadTokens, errs := sender.sendBatch(ctx, tokens, esuuqPushNotification{
 				EventType:  "TEST_PUSH",
 				Title:      "eSuuq Support Test",
 				Body:       "Instant Go FCM push notifications are working!",
 				Collection: "support_tickets",
 			})
+			if len(deadTokens) > 0 {
+				esuuqClearDeadFcmTokens(app, deadTokens)
+			}
 			return e.JSON(http.StatusOK, map[string]any{
 				"ok":           failed == 0 && sent > 0,
 				"staff_tokens": len(tokens),
 				"sent":         sent,
 				"failed":       failed,
+				"dead_cleared": len(deadTokens),
 				"errors":       errs,
 			})
 		})
@@ -1488,9 +1742,12 @@ func esuuqEnsurePerformanceIndexes(app core.App) {
 	}{
 		{"idx_support_tickets_status_assigned", `CREATE INDEX IF NOT EXISTS [[idx_support_tickets_status_assigned]] ON [[support_tickets]] ([[status]], [[assignedSupport]])`},
 		{"idx_support_tickets_created", `CREATE INDEX IF NOT EXISTS [[idx_support_tickets_created]] ON [[support_tickets]] ([[created]])`},
+		{"idx_support_tickets_last_msg", `CREATE INDEX IF NOT EXISTS [[idx_support_tickets_last_msg]] ON [[support_tickets]] ([[lastMessageAt]])`},
 		{"idx_support_chats_ticket", `CREATE INDEX IF NOT EXISTS [[idx_support_chats_ticket]] ON [[support_chats]] ([[ticket]])`},
 		{"idx_shift_supports_user_day_year", `CREATE INDEX IF NOT EXISTS [[idx_shift_supports_user_day_year]] ON [[shift_supports]] ([[support_users]], [[day]], [[year]])`},
+		{"idx_shift_supports_open", `CREATE INDEX IF NOT EXISTS [[idx_shift_supports_open]] ON [[shift_supports]] ([[endshift]], [[startshift]])`},
 		{"idx_staff_users_last_seen_at", `CREATE INDEX IF NOT EXISTS [[idx_staff_users_last_seen_at]] ON [[staff_users]] ([[lastSeenAt]])`},
+		{"idx_staff_users_role_status_job", `CREATE INDEX IF NOT EXISTS [[idx_staff_users_role_status_job]] ON [[staff_users]] ([[role]], [[staffStatus]], [[injobStatus]])`},
 		{"idx_seller_profiles_verification", `CREATE INDEX IF NOT EXISTS [[idx_seller_profiles_verification]] ON [[seller_profiles]] ([[sellerVerification]])`},
 		{"idx_delivery_profiles_verification", `CREATE INDEX IF NOT EXISTS [[idx_delivery_profiles_verification]] ON [[delivery_profiles]] ([[deliveryVerification]])`},
 		{"idx_users_role_approved", `CREATE INDEX IF NOT EXISTS [[idx_users_role_approved]] ON [[users]] ([[role]], [[isApproved]])`},
