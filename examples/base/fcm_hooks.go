@@ -66,12 +66,14 @@ type esuuqFcmSender struct {
 }
 
 type esuuqPushNotification struct {
-	EventType    string
-	Title        string
-	Body         string
-	Collection   string
-	TicketID     string
-	TicketNumber string
+	EventType       string
+	Title           string
+	Body            string
+	Collection      string
+	TicketID        string
+	TicketNumber    string
+	ChatID          string
+	NotificationTag string
 }
 
 type esuuqShiftReminderCache struct {
@@ -237,6 +239,28 @@ func (s *esuuqFcmSender) sendBatch(ctx context.Context, tokens []string, n esuuq
 	}
 
 	endpoint := fmt.Sprintf("https://fcm.googleapis.com/v1/projects/%s/messages:send", s.projectID)
+	notifTag := strings.TrimSpace(n.NotificationTag)
+	if notifTag == "" {
+		uniqueSuffix := fmt.Sprintf("%d", time.Now().UnixNano())
+		switch strings.ToUpper(strings.TrimSpace(n.EventType)) {
+		case "NEW_TICKET":
+			notifTag = "new_ticket_" + esuuqFirstNonEmpty(n.TicketID, n.TicketNumber, uniqueSuffix)
+		case "CHAT_MESSAGE":
+			notifTag = "chat_" + esuuqFirstNonEmpty(n.TicketID, n.TicketNumber, "ticket") + "_" + esuuqFirstNonEmpty(n.ChatID, uniqueSuffix)
+		default:
+			notifTag = strings.ToLower(esuuqFirstNonEmpty(n.EventType, "alert")) + "_" + uniqueSuffix
+		}
+	}
+	dataMap := map[string]string{
+		"event_type":       n.EventType,
+		"collection":       n.Collection,
+		"ticket_id":        n.TicketID,
+		"ticket_number":    n.TicketNumber,
+		"notification_tag": notifTag,
+	}
+	if strings.TrimSpace(n.ChatID) != "" {
+		dataMap["chat_id"] = strings.TrimSpace(n.ChatID)
+	}
 	for _, tok := range tokens {
 		payload := map[string]any{
 			"message": map[string]any{
@@ -245,15 +269,11 @@ func (s *esuuqFcmSender) sendBatch(ctx context.Context, tokens []string, n esuuq
 					"title": n.Title,
 					"body":  n.Body,
 				},
-				"data": map[string]string{
-					"event_type":    n.EventType,
-					"collection":    n.Collection,
-					"ticket_id":     n.TicketID,
-					"ticket_number": n.TicketNumber,
-				},
+				"data": dataMap,
 				"android": map[string]any{
 					"priority": "HIGH",
 					"notification": map[string]any{
+						"tag":                     notifTag,
 						"channel_id":              esuuqFcmChannelID,
 						"default_sound":           true,
 						"default_vibrate_timings": true,
@@ -330,7 +350,7 @@ func esuuqLoadAllStaffTokens(app core.App) []string {
 }
 
 // Loads tokens only for active on-duty support staff:
-// role == SUPPORT, status == ONLINE, injobStatus == InJob.
+// role == SUPPORT, staffStatus == ONLINE, injobStatus == InJob.
 func esuuqLoadEligibleSupportTokens(app core.App) []string {
 	records, err := app.FindAllRecords("staff_users")
 	if err != nil {
@@ -344,7 +364,8 @@ func esuuqLoadEligibleSupportTokens(app core.App) []string {
 		if !strings.EqualFold(strings.TrimSpace(r.GetString("role")), "SUPPORT") {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(r.GetString("status")), "ONLINE") {
+		staffStatus := esuuqFirstNonEmpty(r.GetString("staffStatus"), r.GetString("status"))
+		if !strings.EqualFold(strings.TrimSpace(staffStatus), "ONLINE") {
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(r.GetString("injobStatus")), "InJob") {
@@ -938,7 +959,8 @@ func registerEsuuqFcmHooks(app core.App) {
 		if !strings.EqualFold(strings.TrimSpace(e.Record.GetString("role")), "SUPPORT") {
 			return e.Next()
 		}
-		if !strings.EqualFold(strings.TrimSpace(e.Record.GetString("status")), "ONLINE") {
+		staffStatus := esuuqFirstNonEmpty(e.Record.GetString("staffStatus"), e.Record.GetString("status"))
+		if !strings.EqualFold(strings.TrimSpace(staffStatus), "ONLINE") {
 			return e.Next()
 		}
 		if strings.EqualFold(strings.TrimSpace(e.Record.GetString("injobStatus")), "InJob") {
@@ -981,7 +1003,7 @@ func registerEsuuqFcmHooks(app core.App) {
 	})
 
 	// Notify assigned staff member on a new WAITING_AGENT ticket.
-	// If unassigned, broadcast ONLY to staff_users where role == SUPPORT, status == ONLINE, and injobStatus == InJob.
+	// If unassigned, broadcast ONLY to staff_users where role == SUPPORT, staffStatus == ONLINE, and injobStatus == InJob.
 	app.OnRecordAfterCreateSuccess("support_tickets").BindFunc(func(e *core.RecordEvent) error {
 		status := strings.ToUpper(strings.TrimSpace(e.Record.GetString("status")))
 		if status != "WAITING_AGENT" {
@@ -1102,6 +1124,7 @@ func registerEsuuqFcmHooks(app core.App) {
 			Collection:   "support_chats",
 			TicketID:     ticketID,
 			TicketNumber: ticketNum,
+			ChatID:       chatID,
 		}, func() {
 			fresh, err := app.FindRecordById("support_chats", chatID)
 			if err != nil || fresh == nil {
@@ -1156,13 +1179,13 @@ func registerEsuuqFcmHooks(app core.App) {
 
 			for _, staff := range staffList {
 				// 1. Two-stage lost-connection checker (runs even if FCM sender is nil)
-				status := strings.ToUpper(strings.TrimSpace(staff.GetString("status")))
+				status := strings.ToUpper(strings.TrimSpace(esuuqFirstNonEmpty(staff.GetString("staffStatus"), staff.GetString("status"))))
 				if lastSeen, ok := esuuqParseLastSeenUTC(staff); ok {
 					age := nowUTC.Sub(lastSeen)
 					switch status {
 					case "ONLINE":
 						if age > esuuqBusyTimeout {
-							staff.Set("status", "BUSY")
+							staff.Set("staffStatus", "BUSY")
 							if saveErr := se.App.Save(staff); saveErr != nil {
 								log.Printf("[FCM] auto-busy save failed staff=%s: %v", staff.Id, saveErr)
 							} else {
@@ -1171,7 +1194,7 @@ func registerEsuuqFcmHooks(app core.App) {
 						}
 					case "BUSY":
 						if age > esuuqOfflineTimeout {
-							staff.Set("status", "OFFLINE")
+							staff.Set("staffStatus", "OFFLINE")
 							inJob := strings.TrimSpace(staff.GetString("injobStatus"))
 							changedJob := false
 							if inJob == "" || strings.EqualFold(inJob, "InJob") {
